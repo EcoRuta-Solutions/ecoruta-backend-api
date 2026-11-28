@@ -589,11 +589,22 @@ def comparar_optimizadores(
     }
 
 
+# Límite de búsqueda de OR-Tools que crece con el número de puntos: con pocos puntos
+# GLS llega al óptimo en milisegundos y seguir buscando solo agrega espera.
+LIMITE_BASE_S = 0.5
+LIMITE_POR_PUNTO_S = 0.1
+
+
+def limite_tiempo_escalado(nro_puntos: int, maximo_segundos: float) -> float:
+    """min(maximo, 0.5 + 0.1 × n) segundos. Con 7 puntos: 1.2 s; desde 95 puntos: el máximo."""
+    return min(float(maximo_segundos), LIMITE_BASE_S + LIMITE_POR_PUNTO_S * max(nro_puntos, 0))
+
+
 def repartir_en_rutas(
     matriz_km: Sequence[Sequence[float]],
     nro_vehiculos: int,
     max_paradas_por_ruta: int,
-    tiempo_maximo_segundos: int = 10,
+    tiempo_maximo_segundos: float = 10,
 ) -> list[list[int]]:
     """
     Reparte N puntos entre varios vehículos minimizando la distancia total.
@@ -650,7 +661,7 @@ def repartir_en_rutas(
     parametros.local_search_metaheuristic = (
         routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
     )
-    parametros.time_limit.seconds = tiempo_maximo_segundos
+    parametros.time_limit.FromMilliseconds(int(tiempo_maximo_segundos * 1000))
 
     solucion = routing.SolveWithParameters(parametros)
     if solucion is None:
@@ -670,3 +681,83 @@ def repartir_en_rutas(
 def distancia_camino_km(matriz_km: Sequence[Sequence[float]], orden: Sequence[int]) -> float:
     """Distancia de recorrer `orden` de punta a punta (sin volver al inicio)."""
     return sum(matriz_km[a][b] for a, b in zip(orden, orden[1:]))
+
+
+def ordenar_desde_inicio(
+    matriz_km: Sequence[Sequence[float]],
+    inicio: int,
+    tiempo_maximo_segundos: float = 10,
+) -> list[int]:
+    """
+    Orden de visita de UN vehículo que sale obligatoriamente de `inicio` y
+    termina donde convenga (camino abierto), minimizando la distancia.
+
+    Mismos parámetros de búsqueda que `repartir_en_rutas`. Se usa para comparar
+    contra la ruta base de referencia con el mismo punto de inicio.
+    """
+    cantidad = len(matriz_km)
+    if cantidad == 0:
+        return []
+    if not 0 <= inicio < cantidad:
+        raise ValueError("inicio fuera del rango de puntos")
+    if tiempo_maximo_segundos <= 0:
+        raise ValueError("tiempo_maximo_segundos debe ser mayor que cero")
+    if cantidad == 1:
+        return [inicio]
+
+    # Índices 0..N-1: puntos; N: fin ficticio (llegar a él cuesta 0).
+    fin = cantidad
+    costos = [[0] * (cantidad + 1) for _ in range(cantidad + 1)]
+    for i in range(cantidad):
+        for j in range(cantidad):
+            costos[i][j] = int(round(matriz_km[i][j] * METROS_POR_KILOMETRO))
+
+    manager = pywrapcp.RoutingIndexManager(cantidad + 1, 1, [inicio], [fin])
+    routing = pywrapcp.RoutingModel(manager)
+
+    def distancia_callback(from_index: int, to_index: int) -> int:
+        return costos[manager.IndexToNode(from_index)][manager.IndexToNode(to_index)]
+
+    transito = routing.RegisterTransitCallback(distancia_callback)
+    routing.SetArcCostEvaluatorOfAllVehicles(transito)
+
+    parametros = pywrapcp.DefaultRoutingSearchParameters()
+    parametros.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    parametros.local_search_metaheuristic = (
+        routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    )
+    parametros.time_limit.FromMilliseconds(int(tiempo_maximo_segundos * 1000))
+
+    solucion = routing.SolveWithParameters(parametros)
+    if solucion is None:
+        raise RuntimeError("OR-Tools no pudo ordenar los puntos desde el inicio fijo")
+
+    orden = []
+    index = routing.Start(0)
+    while not routing.IsEnd(index):
+        orden.append(manager.IndexToNode(index))
+        index = solucion.Value(routing.NextVar(index))
+    return orden
+
+
+def vecino_mas_cercano(matriz_km: Sequence[Sequence[float]], inicio: int) -> list[int]:
+    """
+    Orden determinista "de memoria": desde `inicio`, ir siempre al punto no
+    visitado más cercano. Los empates se resuelven por el índice más bajo.
+    """
+    cantidad = len(matriz_km)
+    if cantidad == 0:
+        return []
+    if not 0 <= inicio < cantidad:
+        raise ValueError("inicio fuera del rango de puntos")
+
+    orden = [inicio]
+    pendientes = set(range(cantidad)) - {inicio}
+    actual = inicio
+    while pendientes:
+        actual = min(pendientes, key=lambda j: (matriz_km[actual][j], j))
+        orden.append(actual)
+        pendientes.remove(actual)
+    return orden

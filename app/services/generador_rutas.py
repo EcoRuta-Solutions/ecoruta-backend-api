@@ -28,10 +28,20 @@ from app.models.conductor import Conductor
 from app.models.punto_critico import PuntoCritico
 from app.models.reporte_campo import EstadoReporte
 from app.models.ruta import Parada, Ruta
-from app.services import reportes_service
-from app.services.distancias_service import METODO_OSRM, Punto, matriz_para_puntos
+from app.services import comparacion_rutas, reportes_service
+from app.services.comparacion_rutas import Comparacion
+from app.services.distancias_service import (
+    METODO_OSRM,
+    MatrizDistancias,
+    Punto,
+    matriz_para_puntos,
+)
 from app.services.flota_service import filtrar_camiones
-from app.services.optimizador_service import distancia_camino_km, repartir_en_rutas
+from app.services.optimizador_service import (
+    distancia_camino_km,
+    limite_tiempo_escalado,
+    repartir_en_rutas,
+)
 
 ESTADO_PENDIENTE = "pendiente"
 # Rutas que ya empezaron o terminaron: no se reemplazan.
@@ -309,17 +319,34 @@ class ResultadoRutaConductor:
     nro_puntos: int
     metodo_distancia: str
     rutas_reemplazadas: int
+    # Comparación estimada con la ruta base de referencia (mismos puntos, mismo inicio).
+    comparacion: Comparacion | None = None
+    puntos: list[PuntoGenerado] = field(default_factory=list)
 
 
-def generar_ruta_conductor(db: Session, usuario_id: int, fecha: date, ahora: datetime) -> ResultadoRutaConductor:
-    """Una ruta para el camión del conductor con TODOS los puntos lleno/desbordado vigentes.
+@dataclass
+class CalculoRutaConductor:
+    """Todo lo que necesita la ruta del conductor, sin haber escrito nada en la base."""
+
+    camion: Camion
+    pendientes: list[Ruta]
+    # Ordenados por puntos_criticos.id: el índice 0 es el de id más bajo.
+    puntos: list[PuntoGenerado]
+    matriz: MatrizDistancias
+
+
+# Inicio común de la ruta base de referencia y de la optimizada en la comparación:
+# el punto con el id más bajo (los puntos vienen ordenados por id).
+INDICE_INICIO_COMPARACION = 0
+
+
+def calcular_ruta_conductor(db: Session, usuario_id: int, fecha: date) -> CalculoRutaConductor:
+    """Valida y reúne camión, puntos llenos y matriz del conductor. No escribe en la base.
 
     - El camión sale de conductores.camion_id del conductor activo de ese usuario.
     - Si el camión ya tiene una ruta en curso hoy -> RutaEnCurso (409).
-    - Si tiene rutas pendientes hoy, se reemplazan.
     - Sin puntos llenos -> SinPuntos (422).
-    - Sin tope de paradas: un solo camión recorre todos los puntos llenos.
-    - Incluye los puntos de prototipo (sensor) y deja conductor_id = usuarios.id.
+    - Incluye los puntos de prototipo (sensor).
     """
     conductor = (
         db.query(Conductor)
@@ -352,10 +379,40 @@ def generar_ruta_conductor(db: Session, usuario_id: int, fecha: date, ahora: dat
     matriz = matriz_para_puntos(
         [Punto(p.codigo, p.lat, p.lon) for p in puntos], permitir_mixta=True
     )
+    return CalculoRutaConductor(camion=camion, pendientes=pendientes, puntos=puntos, matriz=matriz)
+
+
+def comparar_ruta_conductor(calculo: CalculoRutaConductor) -> Comparacion:
+    """Ruta base de referencia vs optimizada (estimada), desde el punto de id más bajo."""
     try:
-        [orden] = repartir_en_rutas(matriz.km, 1, len(puntos), config.OPTIMIZADOR_TIEMPO_MAX_S)
+        return comparacion_rutas.comparar(calculo.matriz.km, INDICE_INICIO_COMPARACION)
     except (ValueError, RuntimeError) as error:
         raise ParametroInvalido(str(error))
+
+
+def generar_ruta_conductor(db: Session, usuario_id: int, fecha: date, ahora: datetime) -> ResultadoRutaConductor:
+    """Una ruta para el camión del conductor con TODOS los puntos lleno/desbordado vigentes.
+
+    Validaciones en calcular_ruta_conductor. Además:
+    - Si tiene rutas pendientes hoy, se reemplazan.
+    - Sin tope de paradas: un solo camión recorre todos los puntos llenos.
+    - Deja conductor_id = usuarios.id.
+    - Guarda en la ruta la distancia y duración de la ruta base de referencia y el
+      ahorro estimado (ver app/services/comparacion_rutas.py). La ruta guardada es
+      la de siempre (sin inicio fijo).
+    """
+    calculo = calcular_ruta_conductor(db, usuario_id, fecha)
+    camion, pendientes, puntos, matriz = (
+        calculo.camion, calculo.pendientes, calculo.puntos, calculo.matriz
+    )
+    try:
+        [orden] = repartir_en_rutas(
+            matriz.km, 1, len(puntos),
+            limite_tiempo_escalado(len(puntos), config.OPTIMIZADOR_TIEMPO_MAX_S),
+        )
+    except (ValueError, RuntimeError) as error:
+        raise ParametroInvalido(str(error))
+    comparacion = comparar_ruta_conductor(calculo)
 
     for ruta in pendientes:
         db.delete(ruta)
@@ -386,6 +443,11 @@ def generar_ruta_conductor(db: Session, usuario_id: int, fecha: date, ahora: dat
         distancia_km=round(distancia, 3),
         tiempo_estimado_min=round(minutos, 1),
         metodo_distancia=matriz.metodo,
+        distancia_ruta_base_km=round(comparacion.ruta_fija.distancia_km, 3),
+        duracion_ruta_base_min=round(comparacion.ruta_fija.duracion_min, 1),
+        ahorro_km=round(comparacion.ahorro_km, 3),
+        ahorro_min=round(comparacion.ahorro_min, 1),
+        ahorro_pct=None if comparacion.ahorro_pct is None else round(comparacion.ahorro_pct, 1),
     )
     db.add(ruta)
     db.flush()
@@ -399,4 +461,6 @@ def generar_ruta_conductor(db: Session, usuario_id: int, fecha: date, ahora: dat
         nro_puntos=len(puntos),
         metodo_distancia=matriz.metodo,
         rutas_reemplazadas=len(pendientes),
+        comparacion=comparacion,
+        puntos=puntos,
     )

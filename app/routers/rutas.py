@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -12,7 +12,11 @@ from app.models.ruta import Parada, Ruta
 from app.models.usuario import Usuario
 from app.routers.panel import obtener_estados
 from app.schemas.ruta import (
+    AhorroEstimadoOut,
     CamionRutaOut,
+    ComparacionRutasOut,
+    InicioComparacionOut,
+    ParadaComparacionOut,
     ParadaGeneradaOut,
     ParadaOut,
     ParadaUpdate,
@@ -21,10 +25,11 @@ from app.schemas.ruta import (
     RutaGeneradaOut,
     RutaGenerarRequest,
     RutaOut,
+    RecorridoComparacionOut,
     RutaMiaOut,
     RutasTurnoOut,
 )
-from app.services import alertas_service, generador_rutas, reportes_service
+from app.services import alertas_service, comparacion_rutas, generador_rutas, reportes_service
 
 
 router = APIRouter(prefix="/rutas", tags=["Rutas"])
@@ -352,7 +357,84 @@ def generar_mi_ruta(
         rutas_reemplazadas=resultado.rutas_reemplazadas,
         parametros=generador_rutas.parametros_usados(resultado.metodo_distancia),
         ruta=_a_ruta_generada_out(resultado.ruta),
+        comparacion=(
+            _a_comparacion_out(resultado.comparacion, resultado.puntos, resultado.metodo_distancia)
+            if resultado.comparacion is not None
+            else None
+        ),
     )
+
+
+def _recorrido_out(recorrido, puntos, descripcion: str) -> RecorridoComparacionOut:
+    return RecorridoComparacionOut(
+        descripcion=descripcion,
+        paradas=[
+            ParadaComparacionOut(
+                orden=orden,
+                codigo=puntos[i].codigo,
+                nombre=puntos[i].direccion,
+                lat=puntos[i].lat,
+                lon=puntos[i].lon,
+            )
+            for orden, i in enumerate(recorrido.orden, start=1)
+        ],
+        distancia_km=round(recorrido.distancia_km, 3),
+        duracion_min=round(recorrido.duracion_min, 1),
+    )
+
+
+def _a_comparacion_out(comparacion, puntos, metodo: str) -> ComparacionRutasOut:
+    return ComparacionRutasOut(
+        metodo_distancia=metodo,
+        nro_puntos=len(puntos),
+        inicio=InicioComparacionOut(
+            codigo=puntos[comparacion.inicio].codigo,
+            criterio=comparacion_rutas.CRITERIO_INICIO,
+        ),
+        ruta_fija=_recorrido_out(
+            comparacion.ruta_fija, puntos, comparacion_rutas.DESCRIPCION_RUTA_BASE
+        ),
+        ruta_optimizada=_recorrido_out(
+            comparacion.ruta_optimizada, puntos, comparacion_rutas.DESCRIPCION_RUTA_OPTIMIZADA
+        ),
+        ahorro=AhorroEstimadoOut(
+            km=round(comparacion.ahorro_km, 3),
+            minutos=round(comparacion.ahorro_min, 1),
+            porcentaje=(
+                None if comparacion.ahorro_pct is None else round(comparacion.ahorro_pct, 1)
+            ),
+        ),
+        parametros=generador_rutas.parametros_usados(metodo),
+        notas=comparacion_rutas.NOTAS,
+    )
+
+
+@router.get(
+    "/comparacion-mia",
+    response_model=ComparacionRutasOut,
+)
+def comparacion_mi_ruta(
+    db: Session = Depends(get_db),
+    usuario: Usuario = Depends(require_roles("conductor")),
+):
+    """Vista previa (no guarda nada): ruta base de referencia vs ruta optimizada.
+
+    Usa los mismos puntos que POST /rutas/generar-mia y fija el mismo inicio para
+    las dos rutas (el punto de id más bajo). Resultado ESTIMADO sobre el mapa; la
+    ruta base de referencia no es la ruta real de la municipalidad.
+    409 si no tiene camión o ya tiene una ruta en proceso hoy; 422 sin puntos llenos.
+    """
+    try:
+        calculo = generador_rutas.calcular_ruta_conductor(db, usuario.id, datetime.now().date())
+        comparacion = generador_rutas.comparar_ruta_conductor(calculo)
+    except (generador_rutas.RutaEnCurso, generador_rutas.SinCamionAsignado) as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+    except (generador_rutas.SinPuntos, generador_rutas.ParametroInvalido) as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    finally:
+        db.rollback()  # vista previa: nada que guardar
+
+    return _a_comparacion_out(comparacion, calculo.puntos, calculo.matriz.metodo)
 
 
 @router.get(
@@ -464,10 +546,18 @@ def actualizar_parada(
             detail="Parada no encontrada",
         )
 
+    if not datos.recolectado:
+        parada.recolectado_en = None
+    elif not parada.recolectado or parada.recolectado_en is None:
+        # Se guarda la primera vez que se marca (volver a marcarla no la cambia).
+        parada.recolectado_en = datetime.now(timezone.utc)
     parada.recolectado = datos.recolectado
     if datos.recolectado and parada.punto_critico_id is not None:
-        # Recolectado: la alerta de contenedor lleno de ese punto queda resuelta.
-        alertas_service.resolver(db, parada.punto_critico_id, alertas_service.MOTIVO_RECOLECTADO)
+        # Recolectado: la alerta de contenedor lleno de ese punto queda resuelta, con la
+        # misma hora que la parada (así /informes/resultados las enlaza).
+        alertas_service.resolver(
+            db, parada.punto_critico_id, alertas_service.MOTIVO_RECOLECTADO, parada.recolectado_en
+        )
     db.commit()
     db.refresh(parada)
     return parada
