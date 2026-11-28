@@ -49,7 +49,7 @@ class AlertaResultadoOut(BaseModel):
     )
     turno_ruta_fija: str | None = Field(default=None, description="Turno de la ruta que recolectó")
     proxima_pasada_fija_en: datetime | None = Field(
-        default=None, description="SUPUESTO: próxima hora de inicio del turno según zonas_ruta"
+        default=None, description="Según el horario de inicio del turno (zonas_ruta)"
     )
     espera_ruta_fija_min: float | None = None
     espera_real_min: float | None = Field(default=None, description="MEDIDA (= tiempo_respuesta_min)")
