@@ -198,6 +198,29 @@ class InicioComparacionOut(BaseModel):
     criterio: str
 
 
+class EsperaPuntoOut(BaseModel):
+    codigo: str
+    alerta_creada_en: datetime
+    proxima_pasada_fija_en: datetime | None = Field(
+        description="Según el horario de inicio del turno (zonas_ruta); null sin horario"
+    )
+    espera_ruta_fija_min: float | None = Field(description="alerta_creada_en -> proxima_pasada_fija_en")
+    espera_hasta_ahora_min: float = Field(description="alerta_creada_en -> momento de la consulta")
+
+
+class EsperaComparacionOut(BaseModel):
+    """Espera de los puntos con alerta de sensor activa frente a la pasada de la ruta fija."""
+
+    tipo: Literal["supuesto"] = "supuesto"
+    turno: str = Field(description="Turno del camión del conductor")
+    hora_inicio_ruta_fija: str | None = Field(
+        description="HH:MM (hora de Lima) del tramo 1 más temprano de zonas_ruta; null sin horario"
+    )
+    calculado_en: datetime
+    puntos: list[EsperaPuntoOut]
+    notas: list[str]
+
+
 class ComparacionRutasOut(BaseModel):
     """Ruta base de referencia vs ruta optimizada (ESTIMADA, no se guarda)."""
 
@@ -212,6 +235,10 @@ class ComparacionRutasOut(BaseModel):
     ahorro: AhorroEstimadoOut
     parametros: ParametrosGeneracionOut
     notas: list[str]
+    espera: EsperaComparacionOut | None = Field(
+        default=None,
+        description="Solo en GET /rutas/comparacion-mia; null si no hay alerta de sensor activa",
+    )
 
 
 class RutaMiaOut(BaseModel):

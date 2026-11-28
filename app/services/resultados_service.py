@@ -50,10 +50,10 @@ NOTAS_MEDIDO = [
     "el retraso de detección queda acotado por intervalo_promedio_s (cada cuánto llega una "
     "lectura del sensor).",
     "espera_real_min: MEDIDA, igual a tiempo_respuesta_min (creación de la alerta -> recolectado).",
-    "espera_ruta_fija_min: SUPUESTO. Desde la creación de la alerta hasta proxima_pasada_fija_en: "
-    "la siguiente hora de inicio (en hora de Lima) del tramo 1 más temprano de zonas_ruta para el "
-    "turno de la ruta que recolectó. Supone una pasada diaria a esa hora; el contenedor no tiene "
-    "zona asignada, así que no se sabe qué ruta de zona pasaría.",
+    "proxima_pasada_fija_en: según el horario de inicio del turno (zonas_ruta). Se toma una "
+    "pasada diaria a la hora de inicio (hora de Lima) del tramo 1 más temprano del turno de la "
+    "ruta que recolectó; el contenedor no tiene zona asignada.",
+    "espera_ruta_fija_min: desde la creación de la alerta hasta proxima_pasada_fija_en.",
     "La ruta fija llegaría al punto después de su hora de inicio, así que espera_evitada_min está "
     "subestimada (a favor de la ruta fija). Un valor negativo se muestra tal cual.",
     "Sin horario en zonas_ruta para el turno (p. ej. tarde) o sin parada enlazada: las esperas "
@@ -313,6 +313,69 @@ def calcular(
         "ahorro_pct": ahorro_km / base_km * 100 if base_km > 0 else None,
     }
     return resultado
+
+
+# --- Espera de las alertas activas (GET /rutas/comparacion-mia) ---------------------------
+
+NOTAS_ESPERA_ACTIVA = [
+    "Solo puntos con sensor real (no demo) y una alerta de contenedor lleno activa.",
+    "proxima_pasada_fija_en: según el horario de inicio del turno (zonas_ruta). Se toma una "
+    "pasada diaria a la hora de inicio (hora de Lima) del tramo 1 más temprano del turno del "
+    "camión del conductor, la siguiente después de alerta_creada_en; el contenedor no tiene "
+    "zona asignada.",
+    "Si el turno no tiene horario en zonas_ruta (p. ej. tarde), proxima_pasada_fija_en y "
+    "espera_ruta_fija_min quedan en null.",
+    "espera_hasta_ahora_min: desde la creación de la alerta hasta el momento de la consulta.",
+]
+
+
+@dataclass
+class EsperaActiva:
+    codigo: str
+    alerta_creada_en: datetime
+    proxima_pasada_fija_en: datetime | None
+    espera_ruta_fija_min: float | None
+    espera_hasta_ahora_min: float
+
+
+def esperas_alertas_activas(
+    db: Session, punto_ids: list[int], turno: Turno, ahora: datetime
+) -> tuple[time | None, list[EsperaActiva]]:
+    """(hora de inicio de la ruta fija del turno, esperas de los puntos con alerta de sensor activa).
+
+    Misma regla de pasada fija que /informes/resultados (proxima_pasada_fija).
+    """
+    if not punto_ids:
+        return None, []
+    filas = (
+        db.query(Alerta, PuntoCritico.codigo_unico)
+        .join(PuntoCritico, PuntoCritico.id == Alerta.punto_critico_id)
+        .join(Nodo, Nodo.id == PuntoCritico.nodo_id)  # solo puntos con sensor
+        .filter(
+            Alerta.punto_critico_id.in_(punto_ids),
+            Alerta.tipo == TIPO_CONTENEDOR_LLENO,
+            Alerta.activa.is_(True),
+            Nodo.es_demo.is_(False),
+        )
+        .order_by(Alerta.creada_en, Alerta.id)
+        .all()
+    )
+    hora = _inicio_ruta_fija(db, turno, {})
+    esperas = []
+    for alerta, codigo in filas:
+        pasada = proxima_pasada_fija(alerta.creada_en, hora) if hora is not None else None
+        esperas.append(
+            EsperaActiva(
+                codigo=codigo,
+                alerta_creada_en=alerta.creada_en,
+                proxima_pasada_fija_en=pasada,
+                espera_ruta_fija_min=(
+                    (pasada - alerta.creada_en).total_seconds() / 60 if pasada is not None else None
+                ),
+                espera_hasta_ahora_min=(ahora - alerta.creada_en).total_seconds() / 60,
+            )
+        )
+    return hora, esperas
 
 
 def promedios(resultado: Resultados) -> dict:

@@ -561,4 +561,94 @@ def test_enlace_por_recolectado_en_con_patch_real(entorno):
 def test_notas_de_espera(entorno):
     cliente, _, _, tokens = entorno
     notas = " ".join(resultados(cliente, tokens).json()["medido"]["notas"])
-    assert "espera_real_min: MEDIDA" in notas and "SUPUESTO" in notas and "fecha_ruta" in notas
+    assert "espera_real_min: MEDIDA" in notas and "fecha_ruta" in notas
+    assert "proxima_pasada_fija_en: según el horario de inicio del turno (zonas_ruta)" in notas
+    assert "SUPUESTO" not in notas
+
+
+# --- Bloque "espera" en GET /rutas/comparacion-mia ---------------------------------------
+
+CLAVES_COMPARACION = {"tipo", "metodo_distancia", "nro_puntos", "inicio", "ruta_fija", "ruta_optimizada",
+                      "ahorro", "parametros", "notas", "espera"}
+
+
+def comparacion(cliente, tokens):
+    respuesta = cliente.get("/rutas/comparacion-mia", headers=cabecera(tokens, "cond"))
+    assert respuesta.status_code == 200, respuesta.text
+    return respuesta.json()
+
+
+def test_espera_con_alerta_de_sensor_activa(entorno):
+    cliente, Sesion, ids, tokens = entorno
+    _horarios_zonas(Sesion)  # mañana: 05:30
+    leer(cliente, 92)  # PROTO-UTP lleno: alerta activa
+    with Sesion() as db:  # la alerta se creó hace 90 minutos
+        alerta = db.query(Alerta).one()
+        alerta.creada_en = datetime.now(timezone.utc) - timedelta(minutes=90)
+        db.commit()
+        creada = db.query(Alerta).one().creada_en
+
+    cuerpo = comparacion(cliente, tokens)
+
+    assert set(cuerpo) == CLAVES_COMPARACION  # el resto del contrato no cambia
+    espera = cuerpo["espera"]
+    assert espera["tipo"] == "supuesto"
+    assert (espera["turno"], espera["hora_inicio_ruta_fija"]) == ("manana", "05:30")
+    assert any(nota.startswith("proxima_pasada_fija_en: según el horario de inicio del turno (zonas_ruta)")
+               for nota in espera["notas"])
+    assert not any("SUPUESTO" in nota for nota in espera["notas"])
+    [punto] = espera["puntos"]
+    assert punto["codigo"] == "PROTO-UTP"
+    assert datetime.fromisoformat(punto["alerta_creada_en"]) == creada
+    esperada = proxima_pasada_fija(creada, hora_del_dia(5, 30))  # misma regla que /informes/resultados
+    assert datetime.fromisoformat(punto["proxima_pasada_fija_en"]) == esperada
+    assert punto["espera_ruta_fija_min"] == round((esperada - creada).total_seconds() / 60, 2)
+    assert punto["espera_hasta_ahora_min"] == pytest.approx(90, abs=1)
+
+
+def test_espera_null_sin_alerta_de_sensor_activa(entorno):
+    cliente, Sesion, ids, tokens = entorno
+    _horarios_zonas(Sesion)
+    reporte_campo(Sesion, "130101-1", "lleno", ids["muni"])  # punto sin sensor: no cuenta
+    assert comparacion(cliente, tokens)["espera"] is None
+
+    leer(cliente, 95)
+    leer(cliente, 40)  # bajó: alerta resuelta y PROTO-UTP fuera de la ruta
+    cuerpo = comparacion(cliente, tokens)
+    assert cuerpo["espera"] is None and set(cuerpo) == CLAVES_COMPARACION
+
+
+def test_espera_turno_sin_horario_da_null_en_la_pasada(entorno):
+    cliente, Sesion, ids, tokens = entorno
+    _horarios_zonas(Sesion)  # no hay horario de la tarde
+    with Sesion() as db:
+        db.get(Camion, ids["CAM-M01"]).turno = "tarde"
+        db.commit()
+    leer(cliente, 92)
+
+    espera = comparacion(cliente, tokens)["espera"]
+
+    assert (espera["turno"], espera["hora_inicio_ruta_fija"]) == ("tarde", None)
+    [punto] = espera["puntos"]
+    assert punto["proxima_pasada_fija_en"] is None and punto["espera_ruta_fija_min"] is None
+    assert punto["espera_hasta_ahora_min"] >= 0
+
+
+def test_espera_excluye_sensores_demo(entorno):
+    cliente, Sesion, ids, tokens = entorno
+    _horarios_zonas(Sesion)
+    leer(cliente, 92)
+    with Sesion() as db:
+        nodo = db.get(Nodo, db.query(PuntoCritico).filter_by(codigo_unico="PROTO-UTP").one().nodo_id)
+        nodo.es_demo = True
+        db.commit()
+    assert comparacion(cliente, tokens)["espera"] is None
+
+
+def test_generar_mia_no_cambia_con_el_bloque_espera(entorno):
+    cliente, Sesion, ids, tokens = entorno
+    _horarios_zonas(Sesion)
+    leer(cliente, 92)
+    cuerpo = cliente.post("/rutas/generar-mia", headers=cabecera(tokens, "cond")).json()
+    assert cuerpo["comparacion"]["espera"] is None  # el bloque es solo de la vista previa
+    assert {"nro_puntos", "metodo_distancia", "rutas_reemplazadas", "parametros", "ruta"} <= cuerpo.keys()

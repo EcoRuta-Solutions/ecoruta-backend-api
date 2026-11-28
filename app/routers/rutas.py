@@ -15,6 +15,8 @@ from app.schemas.ruta import (
     AhorroEstimadoOut,
     CamionRutaOut,
     ComparacionRutasOut,
+    EsperaComparacionOut,
+    EsperaPuntoOut,
     InicioComparacionOut,
     ParadaComparacionOut,
     ParadaGeneradaOut,
@@ -29,7 +31,14 @@ from app.schemas.ruta import (
     RutaMiaOut,
     RutasTurnoOut,
 )
-from app.services import alertas_service, comparacion_rutas, generador_rutas, reportes_service
+from app.core.turnos import normalizar_turno, turno_de_hora
+from app.services import (
+    alertas_service,
+    comparacion_rutas,
+    generador_rutas,
+    reportes_service,
+    resultados_service,
+)
 
 
 router = APIRouter(prefix="/rutas", tags=["Rutas"])
@@ -423,10 +432,22 @@ def comparacion_mi_ruta(
     las dos rutas (el punto de id más bajo). Resultado ESTIMADO sobre el mapa; la
     ruta base de referencia no es la ruta real de la municipalidad.
     409 si no tiene camión o ya tiene una ruta en proceso hoy; 422 sin puntos llenos.
+
+    "espera": para los puntos con alerta de sensor activa, la espera hasta la próxima
+    pasada SUPUESTA de la ruta fija (horario de zonas_ruta del turno del camión) y la
+    espera hasta ahora. null si no hay alertas de sensor activas.
     """
+    ahora = datetime.now(timezone.utc)
     try:
         calculo = generador_rutas.calcular_ruta_conductor(db, usuario.id, datetime.now().date())
         comparacion = generador_rutas.comparar_ruta_conductor(calculo)
+        # Mismo turno que tendría la ruta en generar-mia.
+        turno = normalizar_turno(calculo.camion.turno) or turno_de_hora(
+            ahora.astimezone(resultados_service.LIMA).time()
+        )
+        hora_fija, esperas = resultados_service.esperas_alertas_activas(
+            db, [p.id for p in calculo.puntos], turno, ahora
+        )
     except (generador_rutas.RutaEnCurso, generador_rutas.SinCamionAsignado) as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
     except (generador_rutas.SinPuntos, generador_rutas.ParametroInvalido) as error:
@@ -434,7 +455,27 @@ def comparacion_mi_ruta(
     finally:
         db.rollback()  # vista previa: nada que guardar
 
-    return _a_comparacion_out(comparacion, calculo.puntos, calculo.matriz.metodo)
+    salida = _a_comparacion_out(comparacion, calculo.puntos, calculo.matriz.metodo)
+    if esperas:
+        salida.espera = EsperaComparacionOut(
+            turno=turno.value,
+            hora_inicio_ruta_fija=hora_fija.strftime("%H:%M") if hora_fija is not None else None,
+            calculado_en=ahora,
+            puntos=[
+                EsperaPuntoOut(
+                    codigo=e.codigo,
+                    alerta_creada_en=e.alerta_creada_en,
+                    proxima_pasada_fija_en=e.proxima_pasada_fija_en,
+                    espera_ruta_fija_min=(
+                        None if e.espera_ruta_fija_min is None else round(e.espera_ruta_fija_min, 2)
+                    ),
+                    espera_hasta_ahora_min=round(e.espera_hasta_ahora_min, 2),
+                )
+                for e in esperas
+            ],
+            notas=resultados_service.NOTAS_ESPERA_ACTIVA,
+        )
+    return salida
 
 
 @router.get(
