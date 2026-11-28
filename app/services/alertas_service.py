@@ -39,8 +39,13 @@ def abrir_si_no_hay(db: Session, punto: PuntoCritico, nivel_pct: float) -> Alert
     return alerta
 
 
-def resolver(db: Session, punto_id: int, motivo: str) -> int:
-    """Cierra las alertas activas del punto. No hace commit. Devuelve cuántas cerró."""
+def resolver(db: Session, punto_id: int, motivo: str, momento: datetime | None = None) -> int:
+    """Cierra las alertas activas del punto. No hace commit. Devuelve cuántas cerró.
+
+    `momento` (por defecto, ahora en UTC) queda como resuelta_en: al recolectar se
+    pasa el mismo valor que paradas.recolectado_en, así la alerta y la parada se enlazan.
+    """
+    momento = momento or datetime.now(timezone.utc)
     alertas = (
         db.query(Alerta)
         .filter(Alerta.punto_critico_id == punto_id, Alerta.activa.is_(True))
@@ -48,6 +53,6 @@ def resolver(db: Session, punto_id: int, motivo: str) -> int:
     )
     for alerta in alertas:
         alerta.activa = False
-        alerta.resuelta_en = datetime.now(timezone.utc)
+        alerta.resuelta_en = momento
         alerta.motivo_resolucion = motivo
     return len(alertas)

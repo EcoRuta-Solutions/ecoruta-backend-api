@@ -31,6 +31,15 @@ class Ruta(Base):
     distancia_km = Column(Float, nullable=True)
     tiempo_estimado_min = Column(Float, nullable=True)
     metodo_distancia = Column(String, nullable=True)  # osrm | haversine_aprox
+    # Comparación ESTIMADA con la "ruta base de referencia" (vecino más cercano con los
+    # mismos puntos y el mismo inicio; no es la ruta real de la municipalidad). La llena
+    # POST /rutas/generar-mia; null en las demás rutas. Ver app/services/comparacion_rutas.py
+    # y scripts/migrar_comparacion_rutas.py.
+    distancia_ruta_base_km = Column(Float, nullable=True)
+    duracion_ruta_base_min = Column(Float, nullable=True)
+    ahorro_km = Column(Float, nullable=True)
+    ahorro_min = Column(Float, nullable=True)
+    ahorro_pct = Column(Float, nullable=True)
 
     camion = relationship("Camion")
     conductor = relationship("Usuario")
@@ -48,6 +57,9 @@ class Parada(Base):
     )
     orden = Column(Integer, nullable=False) # Orden de la parada en la ruta
     recolectado = Column(Boolean, nullable=False, default=False)
+    # Cuándo se marcó como recolectada (PATCH /rutas/{id}/paradas/{id}); null si no lo está
+    # o si se marcó antes de existir la columna (scripts/migrar_comparacion_rutas.py).
+    recolectado_en = Column(DateTime(timezone=True), nullable=True)
 
     ruta = relationship("Ruta", back_populates="paradas")
     nodo = relationship("Nodo")

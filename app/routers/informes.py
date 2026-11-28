@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_roles
@@ -9,7 +9,19 @@ from app.database import get_db
 from app.models.lectura import Lectura
 from app.models.ruta import Ruta
 from app.routers.panel import obtener_estados
-from app.schemas.informe import InformeResumen, KpiInforme, PuntoSerieInforme
+from app.schemas.informe import (
+    AhorroRutasOut,
+    AlertaResultadoOut,
+    FuncionamientoSensorOut,
+    InformeResumen,
+    KpiInforme,
+    LecturasHoraOut,
+    MedidoOut,
+    PromediosMedidosOut,
+    PuntoSerieInforme,
+    ResultadosOut,
+)
+from app.services import resultados_service
 from app.services.optimizador_service import haversine_km
 
 router = APIRouter(
@@ -160,4 +172,91 @@ def resumen_informe(
         desbordes_por_zona=desbordes_por_zona,
         kilometros_optimizados=kilometros_optimizados,
         kilometros_fijos=kilometros_fijos,
+    )
+
+
+def _r(valor: float | None, decimales: int = 2) -> float | None:
+    return None if valor is None else round(valor, decimales)
+
+
+@router.get("/resultados", response_model=ResultadosOut)
+def resultados(
+    codigo: str = Query(description="Código del punto con sensor, p. ej. PROTO-UTP"),
+    desde: date | None = Query(default=None, description="Día inicial (hora de Lima), inclusivo"),
+    hasta: date | None = Query(default=None, description="Día final (hora de Lima), inclusivo"),
+    db: Session = Depends(get_db),
+):
+    """Métricas MEDIDAS del contenedor real y ahorro ESTIMADO de las rutas guardadas.
+
+    Sin fechas usa todo el historial. Excluye datos demo. 404 si el código no tiene
+    un sensor real vinculado. Ver app/services/resultados_service.py.
+    """
+    try:
+        datos = resultados_service.calcular(db, codigo, desde, hasta)
+    except resultados_service.SinSensor as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except resultados_service.RangoInvalido as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    promedios = resultados_service.promedios(datos)
+    ahorro = datos.ahorro
+    return ResultadosOut(
+        codigo=datos.codigo,
+        nodo_codigo=datos.nodo_codigo,
+        desde=datos.desde,
+        hasta=datos.hasta,
+        zona_horaria=resultados_service.ZONA_HORARIA,
+        medido=MedidoOut(
+            alertas=[
+                AlertaResultadoOut(
+                    alerta_id=a.alerta_id,
+                    creada_en=a.creada_en,
+                    resuelta_en=a.resuelta_en,
+                    motivo_resolucion=a.motivo_resolucion,
+                    nivel_al_crear_pct=a.nivel_al_crear_pct,
+                    tiempo_respuesta_min=_r(a.tiempo_respuesta_min),
+                    nivel_al_recolectar_pct=a.nivel_al_recolectar_pct,
+                    lectura_al_recolectar_en=a.lectura_al_recolectar_en,
+                    enlace_parada=a.enlace_parada,
+                    turno_ruta_fija=a.turno_ruta_fija,
+                    proxima_pasada_fija_en=a.proxima_pasada_fija_en,
+                    espera_ruta_fija_min=_r(a.espera_ruta_fija_min),
+                    espera_real_min=_r(a.espera_real_min),
+                    espera_evitada_min=_r(a.espera_evitada_min),
+                )
+                for a in datos.alertas
+            ],
+            funcionamiento=FuncionamientoSensorOut(
+                lecturas_total=datos.lecturas_total,
+                primera_lectura=datos.primera_lectura,
+                ultima_lectura=datos.ultima_lectura,
+                intervalo_promedio_s=_r(datos.intervalo_promedio_s, 1),
+                lecturas_por_hora=[
+                    LecturasHoraOut(hora=hora, lecturas=n) for hora, n in datos.lecturas_por_hora
+                ],
+            ),
+            promedios=PromediosMedidosOut(
+                alertas=promedios["alertas"],
+                recolectadas=promedios["recolectadas"],
+                resueltas_por_nivel_bajo=promedios["resueltas_por_nivel_bajo"],
+                activas=promedios["activas"],
+                tiempo_respuesta_min=_r(promedios["tiempo_respuesta_min"]),
+                nivel_al_recolectar_pct=_r(promedios["nivel_al_recolectar_pct"]),
+                intervalo_promedio_s=_r(promedios["intervalo_promedio_s"], 1),
+                alertas_con_espera_evitada=promedios["alertas_con_espera_evitada"],
+                espera_ruta_fija_min=_r(promedios["espera_ruta_fija_min"]),
+                espera_real_min=_r(promedios["espera_real_min"]),
+                espera_evitada_min=_r(promedios["espera_evitada_min"]),
+            ),
+            notas=resultados_service.NOTAS_MEDIDO,
+        ),
+        ahorro_rutas=AhorroRutasOut(
+            rutas=ahorro["rutas"],
+            distancia_base_km=round(ahorro["distancia_base_km"], 3),
+            distancia_optimizada_km=round(ahorro["distancia_optimizada_km"], 3),
+            ahorro_km=round(ahorro["ahorro_km"], 3),
+            ahorro_min=round(ahorro["ahorro_min"], 1),
+            ahorro_pct=_r(ahorro["ahorro_pct"], 1),
+            notas=resultados_service.NOTAS_ESTIMADO,
+        ),
     )

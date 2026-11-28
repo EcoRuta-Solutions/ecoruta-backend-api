@@ -70,6 +70,7 @@ class ParadaOut(BaseModel):
     punto_critico_id: int | None = None
     orden: int
     recolectado: bool = False
+    recolectado_en: datetime | None = Field(default=None, description="Cuándo se marcó como recolectada")
     nodo: NodoParadaOut | None = None
     punto_critico: PuntoParadaOut | None = None
 
@@ -168,6 +169,51 @@ class RutasTurnoOut(BaseModel):
     rutas: list[RutaGeneradaOut]
 
 
+class ParadaComparacionOut(BaseModel):
+    orden: int
+    codigo: str
+    nombre: str = Field(description="Dirección del punto (los puntos críticos no tienen nombre)")
+    lat: float
+    lon: float
+
+
+class RecorridoComparacionOut(BaseModel):
+    descripcion: str
+    paradas: list[ParadaComparacionOut]
+    distancia_km: float
+    duracion_min: float
+
+
+class AhorroEstimadoOut(BaseModel):
+    tipo: Literal["estimado"] = "estimado"
+    km: float
+    minutos: float
+    porcentaje: float | None = Field(
+        description="% sobre la ruta base de referencia; null si la ruta base mide 0 km"
+    )
+
+
+class InicioComparacionOut(BaseModel):
+    codigo: str
+    criterio: str
+
+
+class ComparacionRutasOut(BaseModel):
+    """Ruta base de referencia vs ruta optimizada (ESTIMADA, no se guarda)."""
+
+    tipo: Literal["estimado"] = "estimado"
+    metodo_distancia: str = Field(description="osrm | osrm_parcial | haversine_aprox")
+    nro_puntos: int
+    inicio: InicioComparacionOut
+    ruta_fija: RecorridoComparacionOut = Field(
+        description="Ruta base de referencia: no es la ruta real de la municipalidad"
+    )
+    ruta_optimizada: RecorridoComparacionOut
+    ahorro: AhorroEstimadoOut
+    parametros: ParametrosGeneracionOut
+    notas: list[str]
+
+
 class RutaMiaOut(BaseModel):
     """Respuesta de POST /rutas/generar-mia (una ruta para el camión del conductor)."""
 
@@ -176,3 +222,7 @@ class RutaMiaOut(BaseModel):
     rutas_reemplazadas: int
     parametros: ParametrosGeneracionOut
     ruta: RutaGeneradaOut
+    comparacion: ComparacionRutasOut | None = Field(
+        default=None,
+        description="Comparación estimada guardada con la ruta (ver GET /rutas/comparacion-mia)",
+    )
