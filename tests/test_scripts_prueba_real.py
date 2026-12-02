@@ -40,7 +40,8 @@ def ubicacion_en_bd(engine):
     with engine.connect() as c:
         return c.execute(text(
             "SELECT ST_Y(p.ubicacion), ST_X(p.ubicacion), p.este_utm17s, p.norte_utm17s, n.latitud, n.longitud, "
-            "p.referencia FROM puntos_criticos p JOIN nodos n ON n.id = p.nodo_id WHERE p.codigo_unico = 'PROTO-UTP'"
+            "p.referencia, p.direccion FROM puntos_criticos p JOIN nodos n ON n.id = p.nodo_id "
+            "WHERE p.codigo_unico = 'PROTO-UTP'"
         )).one()
 
 
@@ -51,7 +52,8 @@ def test_ubicar_actualiza_punto_geometria_utm_y_sensor(base):
     anterior, nueva = ubicador.ubicar(base, LAT1, LON1, referencia="Puerta 2")
 
     assert (anterior.lat, anterior.lon) == pytest.approx((LAT0, LON0))
-    lat, lon, este, norte, nlat, nlon, referencia = ubicacion_en_bd(base)
+    lat, lon, este, norte, nlat, nlon, referencia, direccion = ubicacion_en_bd(base)
+    assert direccion == "Prototipo EcoRuta (UTP)"  # sin --direccion no cambia
     assert (lat, lon) == pytest.approx((LAT1, LON1))
     assert (nlat, nlon) == pytest.approx((LAT1, LON1))  # el sensor también
     assert referencia == "Puerta 2"
@@ -123,6 +125,53 @@ def test_estado_matriz():
     assert "al día" in ubicador.estado_matriz(LAT1, LON1, con_proto)
     desactualizada = ubicador.estado_matriz(LAT0, LON0, con_proto)
     assert "ubicación anterior" in desactualizada and "calcular_matriz_distancias.py" in desactualizada
+
+
+DIRECCION = "Calle Los Rubies 605, Trujillo"
+
+
+def test_ubicar_con_direccion_la_actualiza(base):
+    anterior, nueva = ubicador.ubicar(base, LAT1, LON1, direccion=f"  {DIRECCION}  ")
+
+    assert anterior.direccion == "Prototipo EcoRuta (UTP)"
+    assert nueva.direccion == DIRECCION
+    assert ubicacion_en_bd(base)[7] == DIRECCION
+    # Volver a correrlo sin --direccion la conserva.
+    _, otra = ubicador.ubicar(base, LAT1, LON1)
+    assert otra.direccion == DIRECCION
+
+
+def test_ubicar_direccion_vacia_no_cambia_nada(base):
+    antes = ubicacion_en_bd(base)
+    with pytest.raises(ubicador.CoordenadaInvalida):
+        ubicador.ubicar(base, LAT1, LON1, direccion="   ")
+    assert ubicacion_en_bd(base) == antes
+    assert ubicador.main(["--lat", str(LAT1), "--lon", str(LON1), "--direccion", " ", "--si"], engine=base) == 1
+    assert ubicacion_en_bd(base) == antes
+
+
+def test_ubicar_main_direccion_vista_previa_y_confirmacion(base, capsys):
+    args = ["--lat", str(LAT1), "--lon", str(LON1), "--direccion", DIRECCION]
+    antes = ubicacion_en_bd(base)
+
+    assert ubicador.main(args, engine=base, preguntar=lambda _: "no") == 0
+    salida = capsys.readouterr().out
+    assert "direccion='Prototipo EcoRuta (UTP)'" in salida  # antes
+    assert f"direccion={DIRECCION!r}" in salida              # después
+    assert ubicacion_en_bd(base) == antes                    # "no": nada cambia
+
+    assert ubicador.main(args, engine=base, preguntar=lambda _: "si") == 0
+    assert ubicacion_en_bd(base)[7] == DIRECCION
+    assert f"direccion={DIRECCION!r}" in capsys.readouterr().out.split("Actualizado:")[1]
+
+
+def test_ubicar_main_direccion_con_si_no_pregunta(base):
+    def no_preguntar(_):
+        raise AssertionError("no debía preguntar")
+
+    args = ["--lat", str(LAT1), "--lon", str(LON1), "--direccion", DIRECCION, "--si"]
+    assert ubicador.main(args, engine=base, preguntar=no_preguntar) == 0
+    assert ubicacion_en_bd(base)[7] == DIRECCION
 
 
 # --- limpiar_datos_prueba ----------------------------------------------------------------------
