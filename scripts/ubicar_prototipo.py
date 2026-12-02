@@ -5,7 +5,9 @@ Actualiza, en UNA sola transacción, todos los lugares donde se guarda su ubicac
 - puntos_criticos.este_utm17s / norte_utm17s (UTM zona 17S, calculadas con PostGIS,
   igual que las del listado oficial);
 - nodos.latitud / nodos.longitud del sensor vinculado (puntos_criticos.nodo_id);
-- puntos_criticos.referencia, solo si se pasa --referencia.
+- puntos_criticos.referencia, solo si se pasa --referencia;
+- puntos_criticos.direccion (lo que la app muestra en "Dirección"), solo si se
+  pasa --direccion.
 
 No toca el historial: los reportes de campo ya guardados conservan su GPS y su
 distancia al punto de ese momento.
@@ -21,6 +23,7 @@ El punto y el sensor deben existir: si no, primero corre crear_punto_prototipo.p
 Uso:
     .\venv\Scripts\python.exe scripts\ubicar_prototipo.py --lat -8.1105 --lon -79.0275
     .\venv\Scripts\python.exe scripts\ubicar_prototipo.py --lat -8.1105 --lon -79.0275 --referencia "Puerta 2, UTP" --si
+    .\venv\Scripts\python.exe scripts\ubicar_prototipo.py --lat -8.1105 --lon -79.0275 --direccion "Calle X 123, Trujillo"
 """
 
 import argparse
@@ -54,6 +57,7 @@ class Ubicacion:
     nodo_lat: float
     nodo_lon: float
     referencia: str | None
+    direccion: str
 
 
 def validar_en_trujillo(lat: float, lon: float) -> None:
@@ -69,7 +73,7 @@ def leer(conexion) -> Ubicacion:
     fila = conexion.execute(
         text(
             "SELECT ST_Y(p.ubicacion), ST_X(p.ubicacion), p.este_utm17s, p.norte_utm17s, "
-            "n.latitud, n.longitud, p.referencia "
+            "n.latitud, n.longitud, p.referencia, p.direccion "
             "FROM puntos_criticos p JOIN nodos n ON n.id = p.nodo_id "
             "WHERE p.codigo_unico = :codigo"
         ),
@@ -88,9 +92,22 @@ def ubicacion_actual(engine: Engine) -> Ubicacion:
         return leer(conexion)
 
 
-def ubicar(engine: Engine, lat: float, lon: float, referencia: str | None = None) -> tuple[Ubicacion, Ubicacion]:
-    """Actualiza la ubicación en una sola transacción. Devuelve (anterior, nueva)."""
+def ubicar(
+    engine: Engine,
+    lat: float,
+    lon: float,
+    referencia: str | None = None,
+    direccion: str | None = None,
+) -> tuple[Ubicacion, Ubicacion]:
+    """Actualiza la ubicación en una sola transacción. Devuelve (anterior, nueva).
+
+    `referencia` y `direccion` solo se cambian si se pasan (None = se conservan).
+    """
     validar_en_trujillo(lat, lon)
+    if direccion is not None:
+        direccion = direccion.strip()
+        if not direccion:
+            raise CoordenadaInvalida("--direccion no puede estar vacía")
     with engine.begin() as conexion:
         anterior = leer(conexion)
         geometria = "ST_SetSRID(ST_MakePoint(:lon, :lat), 4326)"
@@ -99,10 +116,11 @@ def ubicar(engine: Engine, lat: float, lon: float, referencia: str | None = None
                 f"UPDATE puntos_criticos SET ubicacion = {geometria}, "
                 f"este_utm17s = round(ST_X(ST_Transform({geometria}, {SRID_UTM_17S}))), "
                 f"norte_utm17s = round(ST_Y(ST_Transform({geometria}, {SRID_UTM_17S}))), "
-                "referencia = COALESCE(:referencia, referencia) "
+                "referencia = COALESCE(:referencia, referencia), "
+                "direccion = COALESCE(:direccion, direccion) "
                 "WHERE codigo_unico = :codigo"
             ),
-            {"lat": lat, "lon": lon, "referencia": referencia, "codigo": CODIGO},
+            {"lat": lat, "lon": lon, "referencia": referencia, "direccion": direccion, "codigo": CODIGO},
         )
         conexion.execute(
             text(
@@ -146,7 +164,8 @@ def estado_matriz(lat: float, lon: float, cache: dict | None = None) -> str:
 def _texto(u: Ubicacion) -> str:
     return (
         f"lat={u.lat:.6f}, lon={u.lon:.6f} | UTM 17S este={u.este_utm17s}, norte={u.norte_utm17s} | "
-        f"sensor lat={u.nodo_lat:.6f}, lon={u.nodo_lon:.6f} | referencia={u.referencia!r}"
+        f"sensor lat={u.nodo_lat:.6f}, lon={u.nodo_lon:.6f} | referencia={u.referencia!r} | "
+        f"direccion={u.direccion!r}"
     )
 
 
@@ -155,6 +174,7 @@ def main(argv: list[str] | None = None, engine: Engine | None = None, preguntar=
     parser.add_argument("--lat", type=float, required=True, help="Latitud real del contenedor (WGS84)")
     parser.add_argument("--lon", type=float, required=True, help="Longitud real del contenedor (WGS84)")
     parser.add_argument("--referencia", help="Texto de referencia del lugar (opcional)")
+    parser.add_argument("--direccion", help="Dirección que muestra la app (opcional)")
     parser.add_argument("--si", action="store_true", help="No pedir confirmación")
     args = parser.parse_args(argv)
 
@@ -163,6 +183,8 @@ def main(argv: list[str] | None = None, engine: Engine | None = None, preguntar=
 
     try:
         validar_en_trujillo(args.lat, args.lon)
+        if args.direccion is not None and not args.direccion.strip():
+            raise CoordenadaInvalida("--direccion no puede estar vacía")
         anterior = ubicacion_actual(engine)
     except (CoordenadaInvalida, PrototipoNoExiste) as error:
         print(f"ERROR: {error}")
@@ -170,12 +192,13 @@ def main(argv: list[str] | None = None, engine: Engine | None = None, preguntar=
 
     print(f"{CODIGO} ahora:  {_texto(anterior)}")
     print(f"{CODIGO} nueva:  lat={args.lat:.6f}, lon={args.lon:.6f}"
-          + (f" | referencia={args.referencia!r}" if args.referencia is not None else ""))
+          + (f" | referencia={args.referencia!r}" if args.referencia is not None else "")
+          + (f" | direccion={args.direccion.strip()!r}" if args.direccion is not None else ""))
     if not args.si and preguntar("¿Actualizar la ubicación? Escribe 'si' para confirmar: ").strip().lower() != "si":
         print("Cancelado: no se cambió nada.")
         return 0
 
-    _, nueva = ubicar(engine, args.lat, args.lon, args.referencia)
+    _, nueva = ubicar(engine, args.lat, args.lon, args.referencia, args.direccion)
     print(f"Actualizado:     {_texto(nueva)}")
     print(estado_matriz(args.lat, args.lon))
     return 0
